@@ -1,8 +1,4 @@
-"""Railway-compatible service: receives Pub/Sub push messages with temperature readings.
-
-- Every reading is stored in SQLite table `temperatures` (idempotent on eventId)
-- Readings above THRESHOLD create rows in `alerts` (idempotent on eventId)
-"""
+"""Railway backend service: receives Pub/Sub-style HTTP push messages and serves /api/data."""
 import base64
 import json
 import logging
@@ -17,6 +13,10 @@ logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 THRESHOLD = float(os.environ.get("THRESHOLD", "30"))
 DB_PATH = os.environ.get("DB_PATH", "/tmp/thermosense.db")
+INITIAL_READINGS = int(os.environ.get("INITIAL_READINGS", "600"))
+INITIAL_ALERTS = int(os.environ.get("INITIAL_ALERTS", "200"))
+MAX_NEW = 500
+OVERLAP_MS = 2000
 
 
 def get_db():
@@ -33,8 +33,8 @@ def init_db():
                 sensorId TEXT NOT NULL,
                 temperature REAL NOT NULL,
                 unit TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                receivedAt TEXT NOT NULL
+                ts INTEGER NOT NULL,
+                written INTEGER NOT NULL
             )
         """)
         conn.execute("""
@@ -43,8 +43,8 @@ def init_db():
                 sensorId TEXT NOT NULL,
                 temperature REAL NOT NULL,
                 threshold REAL NOT NULL,
-                timestamp TEXT NOT NULL,
-                createdAt TEXT NOT NULL
+                ts INTEGER NOT NULL,
+                written INTEGER NOT NULL
             )
         """)
 
@@ -52,29 +52,13 @@ def init_db():
 init_db()
 
 
+def _now_ms() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 @app.get("/")
 def health():
     return {"status": "ok", "threshold": THRESHOLD}
-
-
-@app.get("/temperatures")
-def list_temperatures():
-    limit = int(request.args.get("limit", "50"))
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM temperatures ORDER BY timestamp DESC LIMIT ?", (limit,)
-        ).fetchall()
-    return jsonify([dict(r) for r in rows])
-
-
-@app.get("/alerts")
-def list_alerts():
-    limit = int(request.args.get("limit", "50"))
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM alerts ORDER BY timestamp DESC LIMIT ?", (limit,)
-        ).fetchall()
-    return jsonify([dict(r) for r in rows])
 
 
 @app.post("/")
@@ -95,37 +79,84 @@ def receive():
         logging.warning("Dropping malformed message: %s", exc)
         return "", 204
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    ts_iso = timestamp.isoformat()
+    ts_ms = int(timestamp.timestamp() * 1000)
+    written_ms = _now_ms()
 
     with get_db() as conn:
-        # 1) Store the reading (INSERT OR REPLACE mirrors Firestore .set() idempotency)
         conn.execute(
             """
-            INSERT OR REPLACE INTO temperatures (eventId, sensorId, temperature, unit, timestamp, receivedAt)
+            INSERT OR REPLACE INTO temperatures (eventId, sensorId, temperature, unit, ts, written)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (event_id, sensor_id, temperature, data.get("unit", "C"), ts_iso, now_iso),
+            (event_id, sensor_id, temperature, data.get("unit", "C"), ts_ms, written_ms),
         )
 
-        # 2) Create an alert only once per event (INSERT OR IGNORE mirrors Firestore .create())
         if temperature > THRESHOLD:
             cursor = conn.execute(
                 """
-                INSERT OR IGNORE INTO alerts (eventId, sensorId, temperature, threshold, timestamp, createdAt)
+                INSERT OR IGNORE INTO alerts (eventId, sensorId, temperature, threshold, ts, written)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (event_id, sensor_id, temperature, THRESHOLD, ts_iso, now_iso),
+                (event_id, sensor_id, temperature, THRESHOLD, ts_ms, written_ms),
             )
             if cursor.rowcount > 0:
                 logging.info(
                     "ALERT %s: %s at %.1f C (threshold %.1f)",
-                    event_id, sensor_id, temperature, THRESHOLD
+                    event_id, sensor_id, temperature, THRESHOLD,
                 )
             else:
                 logging.info("Duplicate event %s: alert already recorded, skipping", event_id)
 
     return "", 204
+
+
+@app.get("/api/data")
+def api_data():
+    since = request.args.get("since", type=int)
+    want_counts = since is None or request.args.get("counts") == "1"
+
+    with get_db() as conn:
+        if since is None:
+            r_rows = conn.execute(
+                "SELECT eventId, sensorId, temperature, ts, written FROM temperatures ORDER BY written DESC LIMIT ?",
+                (INITIAL_READINGS,),
+            ).fetchall()
+            a_rows = conn.execute(
+                "SELECT eventId, sensorId, temperature, ts, written FROM alerts ORDER BY written DESC LIMIT ?",
+                (INITIAL_ALERTS,),
+            ).fetchall()
+        else:
+            cutoff = since - OVERLAP_MS
+            r_rows = conn.execute(
+                "SELECT eventId, sensorId, temperature, ts, written FROM temperatures WHERE written > ? ORDER BY written ASC LIMIT ?",
+                (cutoff, MAX_NEW),
+            ).fetchall()
+            a_rows = conn.execute(
+                "SELECT eventId, sensorId, temperature, ts, written FROM alerts WHERE written > ? ORDER BY written ASC LIMIT ?",
+                (cutoff, MAX_NEW),
+            ).fetchall()
+
+        readings = [dict(r) for r in r_rows]
+        alerts = [dict(a) for a in a_rows]
+
+        written = [r["written"] for r in readings + alerts if r["written"]]
+        cursor = max(written + ([since] if since else [])) if (written or since) else None
+
+        body = {
+            "projectId": "railway-test",
+            "threshold": THRESHOLD,
+            "readings": readings,
+            "alerts": alerts,
+            "cursor": cursor,
+            "serverTime": _now_ms(),
+        }
+        if want_counts:
+            body["totalReadings"] = conn.execute("SELECT COUNT(*) FROM temperatures").fetchone()[0]
+            body["totalAlerts"] = conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+
+    resp = jsonify(body)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 if __name__ == "__main__":

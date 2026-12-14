@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Temperature sensor simulator.
-
-Publishes fake temperature readings to a Pub/Sub topic. Each reading carries a
-unique eventId so the backend can deduplicate republished events.
+"""Temperature sensor simulator for Railway HTTP endpoint.
 
 Usage:
-    python simulate.py --project MY_PROJECT
-    python simulate.py --project MY_PROJECT --sensors 5 --interval 1
-    python simulate.py --project MY_PROJECT --duplicate-every 5   # test dedup
+    python simulate.py --url https://YOUR-SERVICE.up.railway.app
+    python simulate.py --url https://YOUR-SERVICE.up.railway.app --sensors 5 --interval 1
+    python simulate.py --url https://YOUR-SERVICE.up.railway.app --duplicate-every 5
 """
 import argparse
+import base64
 import json
 import random
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
-
-from google.cloud import pubsub_v1
 
 
 class Sensor:
@@ -45,16 +42,31 @@ class Sensor:
         }
 
 
-def publish(publisher, topic_path: str, reading: dict) -> str:
-    data = json.dumps(reading).encode("utf-8")
-    future = publisher.publish(topic_path, data=data, sensorId=reading["sensorId"])
-    return future.result()  # Pub/Sub message ID
+def publish(service_url: str, reading: dict) -> str:
+    msg_id = uuid.uuid4().hex[:10]
+    encoded = base64.b64encode(json.dumps(reading).encode("utf-8")).decode("ascii")
+    envelope = {
+        "message": {
+            "data": encoded,
+            "messageId": msg_id,
+            "attributes": {"sensorId": reading["sensorId"]},
+        }
+    }
+    req = urllib.request.Request(
+        service_url,
+        data=json.dumps(envelope).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status not in (200, 201, 204):
+            raise RuntimeError(f"Unexpected HTTP {resp.status}")
+    return msg_id
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Publish simulated temperatures to Pub/Sub.")
-    parser.add_argument("--project", required=True, help="Google Cloud project ID")
-    parser.add_argument("--topic", default="temperatures", help="Pub/Sub topic name")
+    parser = argparse.ArgumentParser(description="Publish simulated temperatures to Railway HTTP endpoint.")
+    parser.add_argument("--url", required=True, help="Railway backend service URL (e.g., https://xxx.up.railway.app)")
     parser.add_argument("--sensors", type=int, default=3, help="number of simulated sensors")
     parser.add_argument("--interval", type=float, default=2.0, help="seconds between rounds")
     parser.add_argument("--count", type=int, default=0, help="number of rounds (0 = forever)")
@@ -64,28 +76,26 @@ def main() -> None:
                         help="republish the same event every N readings (0 = never)")
     args = parser.parse_args()
 
-    publisher = pubsub_v1.PublisherClient()
-    topic_path = publisher.topic_path(args.project, args.topic)
-
+    target_url = args.url.rstrip("/") + "/"
     sensors = [
         Sensor(f"sensor-{i + 1}", base=random.uniform(20, 25), spike_chance=args.spike_chance)
         for i in range(args.sensors)
     ]
 
-    print(f"Publishing to {topic_path} (Ctrl+C to stop)")
+    print(f"Publishing to {target_url} (Ctrl+C to stop)")
     sent = 0
     rounds = 0
     try:
         while args.count == 0 or rounds < args.count:
             for sensor in sensors:
                 reading = sensor.read()
-                msg_id = publish(publisher, topic_path, reading)
+                msg_id = publish(target_url, reading)
                 sent += 1
                 print(f"[{reading['timestamp']}] {reading['sensorId']}: "
                       f"{reading['temperature']:>5} C  event={reading['eventId']}  msg={msg_id}")
 
                 if args.duplicate_every and sent % args.duplicate_every == 0:
-                    dup_id = publish(publisher, topic_path, reading)
+                    dup_id = publish(target_url, reading)
                     print(f"    ↳ republished same event {reading['eventId']} (msg={dup_id})")
             rounds += 1
             time.sleep(args.interval)
