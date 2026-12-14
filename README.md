@@ -1,224 +1,145 @@
-# Temperature alerts — step-by-step guide
+# ThermoSense Cloud (Railway PaaS Edition)
 
-## Architecture
-
-![Architecture: simulate.py → Pub/Sub → temp-service → Firestore → temp-dashboard → Browser](images/architecture.png)
-
-1. **simulate.py** (your PC) publishes one message per sensor reading to the Pub/Sub topic `temperatures`.
-2. **Pub/Sub** pushes each message (HTTP POST) to the Cloud Run service **temp-service**.
-3. **temp-service** saves every reading in Firestore `temperatures/{eventId}` and, if the
-   temperature is above 30 °C, creates `alerts/{eventId}` (only once per event).
-4. **temp-dashboard** (Cloud Run) reads Firestore and serves the web page + API `/api/data`.
-5. The **browser** refreshes every second and only downloads the new readings.
-
-## Message format
-
-Each message sent by `simulate.py` to Pub/Sub contains one reading as JSON:
-
-```json
-{
-  "eventId": "sensor-2-80f4c932734e",
-  "sensorId": "sensor-2",
-  "temperature": 22.8,
-  "unit": "C",
-  "timestamp": "2026-12-12T07:31:49.136+00:00"
-}
-```
-
-| Field | Meaning |
-|---|---|
-| `eventId` | Unique ID of the reading (sensor name + random hex). Used as the Firestore document ID, which guarantees **one alert per event** |
-| `sensorId` | Which sensor sent the reading (`sensor-1`, `sensor-2`, …) |
-
-The sensor name is also attached as a Pub/Sub attribute (`sensorId`). Pub/Sub gives each
-message its own message ID  different even when the same event is republished  so the
-service relies on `eventId`, not on the message ID.
+**ThermoSense Cloud** is an event-driven IoT temperature monitoring and alerting platform built with a decoupled microservices architecture. Originally designed for Google Cloud Run, Pub/Sub, and Firestore, this implementation runs seamlessly on **Railway (Platform as a Service)** using containerized Flask microservices, HTTP push messaging, and SQLite persistence.
 
 ---
 
-## Screenshots
+## 1. System Architecture
 
-### Simulator running on the PC
+The platform is divided into three independent components: an edge sensor simulator running locally, and two containerized service instances deployed on Railway.
 
-Each line is one message published to Pub/Sub (`event=` is the eventId, `msg=` is the Pub/Sub message ID).
+```mermaid
+flowchart LR
+    subgraph Local["Local Machine (IoT Edge Simulator)"]
+        SIM["simulate.py<br/>(Virtual Temperature Sensors)"]
+    end
 
-![simulate.py output](images/simulation.png)
+    subgraph Railway["Railway PaaS Project"]
+        subgraph Service1["Instance 1: Backend (/service)"]
+            API["Flask Ingestion & Query API<br/>(service/main.py)"]
+            DB[("SQLite Database<br/>(temperatures & alerts)")]
+            API <--> DB
+        end
 
-### ThermoAlert web dashboard
+        subgraph Service2["Instance 2: Frontend (/web)"]
+            WEB["Flask Web Server & Proxy<br/>(web/app.py)"]
+            UI["Dashboard UI<br/>(static/index.html)"]
+            WEB --- UI
+        end
+    end
 
-Live sensor cards, temperature chart with sensor checkboxes and time window, and searchable alerts and readings tables.
+    USER(["User Browser"])
 
-![ThermoAlert dashboard](images/dashboard.png)
-
-### Cloud Run services
-
-The two deployed services: `temp-service` (alert logic) and `temp-dashboard` (web page + API).
-
-![gcloud run services list](images/cloud-run-services.png)
-
-
-## Where each file goes
-
-**In Cloud Shell** (folder `~/temperature-alerts/`):
-
+    SIM -- "HTTP POST /<br/>(Base64 JSON Envelope)" --> API
+    USER -- "HTTPS GET /" --> WEB
+    USER -- "HTTPS GET /api/data?since=ms" --> WEB
+    WEB -- "HTTP GET /api/data?since=ms" --> API
 ```
-~/temperature-alerts/
+
+### Component Breakdown
+1. **Sensor Simulator (`simulate.py`):** Simulates multiple physical temperature sensors drifting around a baseline ($20^\circ\text{C}–25^\circ\text{C}$) with occasional overheating spikes. Each reading is assigned a globally unique `eventId`, wrapped in a Base64-encoded JSON envelope, and sent via `HTTP POST` to the backend service.
+2. **Backend Ingestion & Alert Service (`/service`):** A containerized Python/Flask service that receives incoming telemetry, enforces idempotency on `eventId`, stores readings, evaluates threshold breaches (`temperature > THRESHOLD`), generates alerts, and exposes an incremental query endpoint (`/api/data`).
+3. **Web Dashboard Service (`/web`):** A separate containerized service that serves the interactive Chart.js dashboard (`index.html`) and acts as a reverse proxy forwarding `/api/data` requests to the backend instance via the `SERVICE_URL` environment variable.
+
+---
+
+## 2. Data Flow & Sequence Diagram
+
+The diagram below illustrates how a temperature reading is ingested, deduplicated, stored, and incrementally polled by the browser without reloading the page.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Sim as simulate.py (Edge)
+    participant Svc as Backend (/service)
+    participant DB as SQLite (thermosense.db)
+    participant Web as Frontend (/web)
+    participant Browser as User Dashboard
+
+    loop Every 2 Seconds
+        Sim->>Svc: POST / (Base64 reading + eventId)
+        Svc->>DB: INSERT OR REPLACE INTO temperatures
+        alt Temperature > THRESHOLD (30.0°C)
+            Svc->>DB: INSERT OR IGNORE INTO alerts
+        end
+        Svc-->>Sim: 204 No Content
+    end
+
+    loop Every 1 Second (Polling)
+        Browser->>Web: GET /api/data?since=<cursor_ms>
+        Web->>Svc: GET /api/data?since=<cursor_ms>
+        Svc->>DB: SELECT rows WHERE written > (since - 2000ms)
+        DB-->>Svc: New readings & alerts + updated cursor
+        Svc-->>Web: JSON Payload
+        Web-->>Browser: JSON Payload
+        Browser->>Browser: Deduplicate by eventId & update charts
+    end
+```
+
+---
+
+## 3. Core Cloud & Distributed Systems Concepts
+
+### Idempotent Message Processing
+In distributed messaging systems, network retries can cause the exact same sensor message to be delivered more than once (**at-least-once delivery**). 
+* Every reading carries a unique `eventId` (e.g., `sensor-1-a8f92c104b12`).
+* The backend uses `eventId` as the `PRIMARY KEY` in both tables.
+* Using `INSERT OR IGNORE` on the `alerts` table guarantees that duplicate deliveries of an overheating event will **never** trigger duplicate alerts.
+
+### Cursor-Based Incremental Polling
+Instead of fetching the entire database every second, the dashboard tracks a millisecond server-write timestamp (`cursor`):
+1. On initial page load (`GET /api/data`), the backend returns the latest readings and a `cursor` timestamp.
+2. On subsequent polls (`GET /api/data?since=<cursor>`), the backend queries only rows written after `cursor - 2000ms` (a 2-second overlap window ensures out-of-order arrivals are never missed).
+3. The frontend deduplicates incoming records in memory using `eventId`.
+
+### Why Railway is PaaS (Platform as a Service)
+* **Managed Runtime & Infrastructure:** Railway builds the Docker containers (`service/Dockerfile` and `web/Dockerfile`), provisions HTTPS domains (`*.up.railway.app`), injects dynamic `$PORT` routing, and manages underlying Linux servers automatically.
+* **Service Isolation:** Each card on the Railway canvas runs as an isolated container instance with its own CPU, memory, and environment variables.
+
+---
+
+## 4. Repository Structure
+
+```text
+ThermoSense-Cloud/
 ├── service/
-│   ├── main.py
-│   ├── requirements.txt
-│   └── Dockerfile
-└── web/
-    ├── app.py
-    ├── requirements.txt
-    ├── Dockerfile
-    └── static/
-        └── index.html
-```
-
-**On your PC** (any folder, for example `C:\temperature-sim\`):
-
-```
-C:\temperature-sim\
-├── simulate.py
-└── requirements-simulator.txt
+│   ├── Dockerfile          # Container image definition for the backend
+│   ├── main.py             # Ingestion endpoint, SQLite storage, alert logic, /api/data
+│   └── requirements.txt    # Flask & Gunicorn dependencies
+├── web/
+│   ├── Dockerfile          # Container image definition for the web dashboard
+│   ├── app.py              # Static file server & /api/data proxy to SERVICE_URL
+│   ├── requirements.txt    # Flask & Gunicorn dependencies
+│   └── static/
+│       └── index.html      # Real-time dashboard UI & Chart.js visualization
+├── simulate.py             # Local IoT sensor traffic generator
+└── README.md               # Project documentation
 ```
 
 ---
 
-# PART 1 — In Cloud Shell
+## 5. Deployment & Running Instructions
 
-Open https://console.cloud.google.com and click the **`>_`** icon (top right).
+### Step 1: Deploy Backend Instance (`/service`) on Railway
+1. Create a new Railway project and connect this GitHub repository.
+2. Open **Settings → Source** and set **Root Directory** to `/service`.
+3. Under **Settings → Networking**, click **Generate Domain** to expose the backend URL (e.g., `https://<backend-domain>.up.railway.app`).
+4. *(Optional)* Set `THRESHOLD` in **Variables** (defaults to `30`).
 
-### Step 1. Set your project ID ⚠️ most important step
+### Step 2: Deploy Frontend Instance (`/web`) on Railway
+1. Inside the same Railway project, click **+ Create → GitHub Repo** and select this repository again.
+2. Open **Settings → Source** and set **Root Directory** to `/web`.
+3. Open **Variables** and add:
+   * `SERVICE_URL` = `https://<backend-domain>.up.railway.app` *(no trailing slash)*
+4. Under **Settings → Networking**, click **Generate Domain** and open the URL in your browser.
 
-Find your real project ID:
-
-```bash
-gcloud projects list
-```
-
-Copy the value in the **PROJECT_ID** column (e.g. `my-project-123456`).
-**Do not type `your-project-id`** — replace `REAL_ID` below with your own value:
-
-```bash
-export PROJECT_ID=REAL_ID
-export REGION=europe-west1
-gcloud config set project $PROJECT_ID
-echo $PROJECT_ID
-```
-
-`echo` must print your real ID.
-
-> ⚠️ `export` is lost when Cloud Shell closes or restarts.
-> Each time you come back, run the two `export` lines again before anything else.
-
-### Step 2. Enable the services
+### Step 3: Run the Sensor Simulator Locally
+From your local machine, run `simulate.py` pointing to your deployed backend URL:
 
 ```bash
-gcloud services enable run.googleapis.com pubsub.googleapis.com \
-  firestore.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+# Standard simulation (3 sensors, 2-second interval, 30% spike probability)
+python simulate.py --url https://<backend-domain>.up.railway.app --spike-chance 0.3
+
+# Test idempotency / deduplication (republishes every 5th reading)
+python simulate.py --url https://<backend-domain>.up.railway.app --duplicate-every 5
 ```
-
-### Step 3. Create the Firestore database
-
-```bash
-gcloud firestore databases create --location=$REGION
-```
-
-If it says the database already exists, that's fine — continue.
-
-### Step 4. Create the Pub/Sub topic
-
-```bash
-gcloud pubsub topics create temperatures
-```
-
-### Step 5. Deploy the alert service to Cloud Run
-
-```bash
-cd ~/temperature-alerts/service
-gcloud run deploy temp-service --source . --region $REGION \
-  --no-allow-unauthenticated --set-env-vars THRESHOLD=30
-cd ~/temperature-alerts
-```
-
-If it asks to create an Artifact Registry repository, answer **Y**.
-
-### Step 6. Connect Pub/Sub to Cloud Run
-
-```bash
-gcloud iam service-accounts create pubsub-invoker --display-name "Pub/Sub invoker"
-
-gcloud run services add-iam-policy-binding temp-service --region $REGION \
-  --member=serviceAccount:pubsub-invoker@$PROJECT_ID.iam.gserviceaccount.com \
-  --role=roles/run.invoker
-
-SERVICE_URL=$(gcloud run services describe temp-service --region $REGION --format='value(status.url)')
-echo $SERVICE_URL
-
-gcloud pubsub subscriptions create temperatures-push --topic temperatures \
-  --push-endpoint=$SERVICE_URL/ \
-  --push-auth-service-account=pubsub-invoker@$PROJECT_ID.iam.gserviceaccount.com \
-  --ack-deadline=30
-```
-
-### Step 7. Deploy the web dashboard (no Firebase needed)
-
-```bash
-cd ~/temperature-alerts/web
-gcloud run deploy temp-dashboard --source . --region $REGION \
-  --allow-unauthenticated --set-env-vars THRESHOLD=30
-cd ~/temperature-alerts
-```
-
-At the end it prints a **Service URL** like `https://temp-dashboard-xxxx.run.app`.
-Open it: that's your dashboard. It reads Firestore on the server and refreshes
-every 2 seconds. The top right shows `Project: <your id> · Live · N readings`.
-
-Keep `THRESHOLD` the same as in step 5.
-
----
-
-# PART 2 — On your PC
-
-Do this **after Part 1** (the topic must exist).
-
-### Step 9. Install the tools (only once)
-
-1. **Python**: https://www.python.org/downloads/ — tick **"Add Python to PATH"**.
-2. **Google Cloud CLI**: https://cloud.google.com/sdk/docs/install
-
-### Step 10. Install and log in (only once)
-
-Open a terminal (cmd or PowerShell) in `C:\temperature-sim\`:
-
-```bash
-pip install -r requirements-simulator.txt
-gcloud auth application-default login
-```
-
-The browser opens: sign in with **the same Google account** as in Cloud Shell.
-
-### Step 11. Run the simulator
-
-Replace `REAL_ID` with your project ID:
-
-```bash
-python simulate.py --project REAL_ID
-```
-
-Open your dashboard (the Service URL from step 7): temperatures appear live and
-alerts appear when a value goes above 30 °C. Stop with **Ctrl+C**.
-
-Options:
-
-```bash
-python simulate.py --project REAL_ID --sensors 5 --interval 1   # more sensors, faster
-python simulate.py --project REAL_ID --spike-chance 0.3         # more alerts
-python simulate.py --project REAL_ID --count 10                 # stop after 10 rounds
-```
-
----
-
----
-
